@@ -17,3 +17,5 @@ z-others/
 .env
 util/.env
 util/config.json
+config/config.json
+config/.env

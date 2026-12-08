@@ -6,8 +6,11 @@
  # @Description: 启动 YOLOE 复核推理页（浏览器上传图片 + 文本提示词）。可信内网使用，无登录。
  # @Command: bash 3-review_server/0-build_server.sh
 ###
-SERVER_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-REVIEW_ROOT="$SERVER_DIR"
+WORK_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+ROOT_DIR=$(cd "$WORK_DIR/.." && pwd)
+REVIEW_ROOT="$ROOT_DIR"
+SERVER_DIR="$ROOT_DIR"
+PROJECT_ROOT="$REVIEW_ROOT"
 YOLOE_ROOT="${YOLOE_ROOT:-/path/to/YOLOE}"
 PROJECT_ROOT="$REVIEW_ROOT"
 
@@ -20,11 +23,11 @@ host="0.0.0.0"                             # 监听地址；给他人用必须�
 port=8088                                  # 浏览器端口
 public_ip="<public-ip>"                    # 公网 IP（发给同事用这个）
 #------------------------------------------#
-config="$SERVER_DIR/util/config.json"      # 模型注册表 / 超时 / 上传上限
+config="$ROOT_DIR/config/config.json"      # 模型注册表 / 超时 / 上传上限
 #------------------------------------------#
 
 # 固定路径（无需修改）
-data_dir="$SERVER_DIR/data"
+data_dir="$ROOT_DIR/data"
 mobileclip="$PROJECT_ROOT/weights/mobileclip_blt.pt"
 
 
@@ -70,7 +73,7 @@ fi
 echo "config ${config}"
 echo "data   ${data_dir}"
 echo "--------------------------------------"
-python "$SERVER_DIR/util/server.py" \
+python "$ROOT_DIR/util/server.py" \
   --host     "$host" \
   --port     "$port" \
   --device   "cuda:$devices" \

@@ -48,15 +48,18 @@
 
     <section class="panel viewer-panel">
       <div class="toolbar">
-        <button id="prev" type="button">上一张</button>
-        <button id="next" type="button">下一张</button>
+        <button id="prev" type="button" title="上一张 (A / ←)">上一张</button>
+        <button id="next" type="button" title="下一张 (D / →)">下一张</button>
         <button id="reset-view" type="button">复位</button>
         <span class="sep" aria-hidden="true"></span>
         <label class="chk"><input id="show-box" type="checkbox" checked /> 框</label>
         <label class="chk"><input id="show-mask" type="checkbox" checked /> 掩膜</label>
         <label class="chk"><input id="show-label" type="checkbox" checked /> label</label>
         <label class="chk"><input id="show-conf" type="checkbox" checked /> conf</label>
+        <span class="toolbar-right">
+        <span id="sam-status" class="sam-status" hidden></span>
         <label class="chk sam-chk" id="sam-chk-label" title="勾选后掩膜用 Triton SAM 按框重算"><input id="show-sam" type="checkbox" /> SAM 掩膜</label>
+        </span>
       </div>
       <div class="stage" id="stage">
         <canvas id="view"></canvas>
@@ -78,6 +81,10 @@
     </section>
   </main>
 
+  <div id="chip-menu" class="chip-menu" hidden>
+    <button type="button" data-chip-scope="current">删除当前</button>
+    <button type="button" data-chip-scope="all">删除全部</button>
+  </div>
   <script src="/static/app.js"></script>
 </body>
 </html>

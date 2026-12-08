@@ -35,7 +35,10 @@ def load_api_key(cfg: dict, base_dir: Path) -> str:
         val = (os.environ.get(name) or "").strip()
         if val:
             return val
-    rels = cfg.get("env_files") or ["util/.env", ".env"]
+    rels = [str(x) for x in (cfg.get("env_files") or [])]
+    for extra in ("config/.env", "util/.env", ".env"):
+        if extra not in rels:
+            rels.append(extra)
     for rel in rels:
         path = Path(str(rel))
         if not path.is_absolute():
@@ -146,7 +149,7 @@ class UltralyticsVLM:
 
     def locate(self, image_path: Path, classes: list) -> list:
         if not self.key:
-            raise RuntimeError("未配置 ULTRALYTICS_API_KEY（util/.env 或环境变量）")
+            raise RuntimeError("未配置 ULTRALYTICS_API_KEY（config/.env 或环境变量）")
         path = Path(image_path)
         if not path.is_file():
             raise FileNotFoundError(str(path))

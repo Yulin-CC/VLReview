@@ -27,7 +27,7 @@ def parse_args():
     parser.add_argument("--host", default=None)
     parser.add_argument("--port", type=int, default=None)
     parser.add_argument("--device", default=None)
-    parser.add_argument("--config", default=str(UTIL_DIR / "config.json"))
+    parser.add_argument("--config", default=str(SERVER_DIR / "config" / "config.json"))
     parser.add_argument("--data-dir", default=str(SERVER_DIR / "data"))
     return parser.parse_args()
 

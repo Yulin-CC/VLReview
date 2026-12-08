@@ -222,10 +222,13 @@ function fillConfig(cfg) {
   const sel = $("model");
   sel.innerHTML = "";
   (cfg.models || []).forEach((m) => {
-    if (!m.available) return;
     const opt = document.createElement("option");
     opt.value = m.id;
-    opt.textContent = m.backend ? (m.name + " [" + m.backend + "]") : m.name;
+    opt.textContent = m.backend ? ("[" + m.backend + "] " + m.name) : m.name;
+    if (!m.available) {
+      opt.disabled = true;
+      opt.textContent += " (unavailable)";
+    }
     sel.appendChild(opt);
   });
   const firstOk = (cfg.models || []).find((m) => m.available);
@@ -442,7 +445,10 @@ function modelGroups() {
   byId.forEach((g, id) => {
     if (!out.some((x) => x.id === id)) out.push(g);
   });
-  return out;
+  // 右侧只显示本次打开的任务所用模型；其它历史模型不占卡片
+  const curMid = currentModelId();
+  if (!curMid) return [];
+  return out.filter((g) => g.id === curMid);
 }
 
 //-------------#
@@ -510,29 +516,26 @@ function mergedCountFor(label) {
 //-------------#
 // 同一模型组里、同一张图、还含这一类的任务 / 图片下标
 //-------------#
-function groupTargets(label) {
+function groupTargets(label, allItems) {
   const name = imageName();
   const g = modelGroups().find((x) => x.id === currentModelId());
   const targets = [];
-  if (!g || !name) return targets;
+  if (!g || (!allItems && !name)) return targets;
+  const hasLab = (item) => ((item && item.result && item.result.regions) || [])
+    .some((r) => String((r && r.label) || "") === label);
   g.tasks.forEach((t) => {
     const full = (state.taskCache && state.taskCache[t.id])
       || (state.task && state.task.id === t.id ? state.task : null);
     if (!full) return;
-    const index = (full.items || []).findIndex((x) => x && x.name === name);
-    if (index < 0) return;
-    const item = full.items[index];
-    const has = ((item && item.result && item.result.regions) || [])
-      .some((r) => String((r && r.label) || "") === label);
-    if (has) targets.push({ taskId: t.id, index });
+    (full.items || []).forEach((item, index) => {
+      if (!item) return;
+      if (!allItems && item.name !== name) return;
+      if (hasLab(item)) targets.push({ taskId: t.id, index });
+    });
   });
   return targets;
 }
 
-//-------------#
-// 合并视图：每个 region 带上来源（_taskId / _itemIndex / _index），
-// 只在内存里用，不写进 json、也不改接口返回
-//-------------#
 function tagRegions(regions, taskId, itemIndex) {
   return (regions || []).map((r, i) => Object.assign({}, r, {
     _taskId: taskId,
@@ -953,9 +956,52 @@ function samMetaText(item) {
   return "";
 }
 
+
+function renderSamStatus(item) {
+  const el = $("sam-status");
+  if (!el) return;
+  el.hidden = true;
+  el.className = "sam-status";
+  el.textContent = "";
+  if (!samOn()) return;
+  if (!state.samAvailable) {
+    el.hidden = false;
+    el.className = "sam-status err";
+    el.textContent = "SAM 不可用";
+    return;
+  }
+  if (!item) return;
+  const key = samKey();
+  const status = (item.sam && item.sam.status) || "";
+  const left = ((state.task && state.task.items) || []).filter((it) => samNeedsWork(it)).length;
+  const busy = status === "running" || (samMissing(item) && (state.samReq[key] || status === "queued"));
+  const err = state.samErr[key] || (status === "error" ? (item.sam && item.sam.message) : "");
+  if (busy || samMissing(item)) {
+    el.hidden = false;
+    el.className = "sam-status busy";
+    el.textContent = left > 1 ? ("掩膜生成中… 队列 " + left) : "掩膜生成中…";
+    return;
+  }
+  if (err) {
+    el.hidden = false;
+    el.className = "sam-status err";
+    el.textContent = "掩膜失败";
+    el.title = String(err);
+    return;
+  }
+  if (status === "done") {
+    const regs = (item.result && item.result.regions) || [];
+    const ok = regs.filter((r) => r.samPoints && r.samPoints.length >= 3).length;
+    el.hidden = false;
+    el.className = "sam-status ok";
+    el.textContent = (regs.length ? ("掩膜 " + ok + "/" + regs.length) : "掩膜已完成") + (left ? (" · 其余 " + left) : "");
+  }
+}
+
 function renderItemMeta(item) {
   if (!item) {
     $("item-meta").textContent = "尚未加载任务";
+    renderSamStatus(null);
     return;
   }
   const n = (state.task && state.task.items ? state.task.items.length : 0);
@@ -966,43 +1012,66 @@ function renderItemMeta(item) {
     extra = "  首次会加载 MobileCLIP，请稍候";
   }
   $("item-meta").textContent = `${item.name}  ${state.itemIndex + 1}/${n}  ${statusLabel(item.status)}  ${regs.length} 个目标  ${cost}${extra}${samMetaText(item)}`;
+  renderSamStatus(item);
+}
+
+function samItemKey(index) {
+  return `${(state.task && state.task.id) || ""}#${index}`;
+}
+
+function samNeedsWork(item) {
+  if (!item) return false;
+  if (item.sam && item.sam.status === "running") return true;
+  if (item.sam && item.sam.status === "queued") return true;
+  return samMissing(item);
+}
+
+function taskSamPending() {
+  const items = (state.task && state.task.items) || [];
+  return items.some((it) => samNeedsWork(it));
 }
 
 function maybeRequestSam() {
   if (!samOn()) return;
-  const item = currentItem();
-  if (!samMissing(item)) return;
-  const key = samKey();
-  if (state.samReq[key]) {
-    startSamPoll();
-    return;
-  }
   const taskId = state.task && state.task.id;
   if (!taskId) return;
-  state.samReq[key] = true;
-  const index = state.itemIndex;
-  fetch(`/api/tasks/${taskId}/items/${index}/sam`, { method: "POST" })
-    .then((res) => res.json())
-    .then((data) => {
-      if (!data.ok) throw new Error((data.error && data.error.message) || "SAM 请求失败");
-      state.samErr[key] = "";
-      renderItemMeta(currentItem());
-      startSamPoll();
-    })
-    .catch((e) => {
-      state.samErr[key] = e.message;
-      state.samReq[key] = false;
-      renderItemMeta(currentItem());
-    });
+  const items = state.task.items || [];
+  let started = 0;
+  items.forEach((item, index) => {
+    if (!samMissing(item)) return;
+    const key = samItemKey(index);
+    if (state.samReq[key]) return;
+    state.samReq[key] = true;
+    started += 1;
+    fetch(`/api/tasks/${taskId}/items/${index}/sam`, { method: "POST" })
+      .then((res) => res.json())
+      .then((data) => {
+        if (!data.ok) throw new Error((data.error && data.error.message) || "SAM request failed");
+        state.samErr[key] = "";
+        renderItemMeta(currentItem());
+        startSamPoll();
+      })
+      .catch((e) => {
+        state.samErr[key] = e.message;
+        state.samReq[key] = false;
+        renderItemMeta(currentItem());
+      });
+  });
+  if (started || taskSamPending()) startSamPoll();
 }
 
 function startSamPoll() {
   if (state.samPoll) return;
   state.samPoll = setInterval(() => {
-    const item = currentItem();
-    if (!state.task || !item || !samOn() || !samMissing(item)) {
+    if (!state.task || !samOn()) {
+      stopSamPoll();
+      return;
+    }
+    maybeRequestSam();
+    if (!taskSamPending()) {
       stopSamPoll();
       draw();
+      renderItemMeta(currentItem());
       return;
     }
     openTask(state.task.id).catch(() => {});
@@ -1265,7 +1334,87 @@ async function submit() {
   }
 }
 
+
+function hideChipMenu() {
+  const menu = $("chip-menu");
+  if (!menu) return;
+  menu.hidden = true;
+  menu._label = "";
+}
+
+function showChipMenu(anchor, label) {
+  const menu = $("chip-menu");
+  if (!menu || !anchor) return;
+  menu._label = label;
+  menu.hidden = false;
+  const r = anchor.getBoundingClientRect();
+  const w = menu.offsetWidth || 148;
+  let left = r.right - w;
+  let top = r.bottom + 4;
+  if (left < 8) left = 8;
+  if (left + w > window.innerWidth - 8) left = window.innerWidth - w - 8;
+  if (top + 80 > window.innerHeight) top = r.top - 80;
+  menu.style.left = left + "px";
+  menu.style.top = top + "px";
+}
+
+async function dropLabel(label, allItems) {
+  await ensureGroupTasks(currentModelId());
+  const targets = groupTargets(label, allItems);
+  if (!targets.length) {
+    setMsg("没找到含 " + label + " 的记录", true);
+    return;
+  }
+  let ok = 0;
+  let firstError = "";
+  for (const target of targets) {
+    try {
+      const updated = await api(
+        `/api/tasks/${target.taskId}/items/${target.index}/drop`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ labels: [label] }),
+        },
+      );
+      applyDropTo(target.taskId, target.index, updated);
+      ok += 1;
+    } catch (err) {
+      if (!firstError) firstError = err.message;
+    }
+  }
+  draw();
+  renderModelChips();
+  renderItemMeta(currentItem());
+  const scope = allItems ? "全部图" : "当前图";
+  if (ok === targets.length) {
+    setMsg("已删除" + scope + "中 " + label + " 的结果（" + ok + " 张）", false, 2600);
+  } else {
+    setMsg("已删除 " + ok + "/" + targets.length + " 里的 " + label + "，" + firstError, true);
+  }
+}
+
 function bind() {
+
+  const chipMenu = $("chip-menu");
+  if (chipMenu && !chipMenu._bound) {
+    chipMenu._bound = true;
+    chipMenu.addEventListener("click", (ev) => {
+      const btn = ev.target.closest("[data-chip-scope]");
+      if (!btn) return;
+      ev.stopPropagation();
+      const label = chipMenu._label;
+      const allItems = btn.getAttribute("data-chip-scope") === "all";
+      hideChipMenu();
+      if (!label) return;
+      dropLabel(label, allItems).catch((err) => setMsg(err.message, true));
+    });
+    document.addEventListener("click", () => hideChipMenu());
+    window.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") hideChipMenu();
+    });
+  }
+
   $("files").addEventListener("change", (e) => {
     onFilesPicked(e.target.files);
   });
@@ -1370,9 +1519,6 @@ function bind() {
     const ph = e.target.closest("[data-ph]");
     const open = e.target.closest("[data-open-model]");
     if (delPh) {
-      //-------------#
-      // 芯片里的小图标：把这一类从"同一模型组 + 同一张图"的所有任务里删掉，删完芯片就消失
-      //-------------#
       e.stopPropagation();
       const label = delPh.getAttribute("data-del-ph");
       const item = currentItem();
@@ -1381,45 +1527,8 @@ function bind() {
         setMsg("这张图还没推理成功，暂不能删除结果", true);
         return;
       }
-      const total = mergedCountFor(label);
-      if (!total) return;
-      if (!confirm(`删除当前图中 ${label} 的 ${total} 个结果？删除后写回任务记录`)) return;
-      try {
-        await ensureGroupTasks(currentModelId());
-        const targets = groupTargets(label);
-        if (!targets.length) {
-          setMsg(`没找到含 ${label} 的记录`, true);
-          return;
-        }
-        let ok = 0;
-        let firstError = "";
-        for (const target of targets) {
-          try {
-            const updated = await api(
-              `/api/tasks/${target.taskId}/items/${target.index}/drop`,
-              {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ labels: [label] }),
-              },
-            );
-            applyDropTo(target.taskId, target.index, updated);
-            ok += 1;
-          } catch (err) {
-            if (!firstError) firstError = err.message;
-          }
-        }
-        draw();
-        renderModelChips();
-        renderItemMeta(currentItem());
-        if (ok === targets.length) {
-          setMsg(`已删除当前图中 ${label} 的 ${total} 个结果`, false, 2600);
-        } else {
-          setMsg(`已删除 ${ok}/${targets.length} 个任务里的 ${label}：${firstError}`, true);
-        }
-      } catch (err) {
-        setMsg(err.message, true);
-      }
+      if (!mergedCountFor(label) && !groupTargets(label, true).length) return;
+      showChipMenu(delPh, label);
       return;
     }
     if (del) {
@@ -1521,8 +1630,8 @@ function bind() {
       return;
     }
     if (typing) return;
-    if (ev.key === "ArrowLeft") $("prev").click();
-    if (ev.key === "ArrowRight") $("next").click();
+    if (ev.key === "ArrowLeft" || ev.key === "a" || ev.key === "A") $("prev").click();
+    if (ev.key === "ArrowRight" || ev.key === "d" || ev.key === "D") $("next").click();
     if (ev.key === "Escape") clearSelection();
   });
   new ResizeObserver(draw).observe($("stage"));

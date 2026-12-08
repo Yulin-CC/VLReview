@@ -241,8 +241,37 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
   margin-bottom: 8px;
 }
 .chk { font-size: 12px; color: var(--muted); display: flex; gap: 4px; align-items: center; }
-.toolbar .sam-chk {
+.toolbar-right {
   margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 22px;
+}
+.toolbar .sam-status {
+  font-size: 12px;
+  color: var(--accent);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.toolbar .sam-status.busy::before {
+  content: "";
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: sam-pulse 0.9s ease-in-out infinite;
+  vertical-align: middle;
+}
+.toolbar .sam-status.ok { color: var(--ok); font-weight: 500; }
+.toolbar .sam-status.err { color: var(--danger); }
+@keyframes sam-pulse {
+  0%, 100% { opacity: 0.35; transform: scale(0.85); }
+  50% { opacity: 1; transform: scale(1); }
+}
+.toolbar .sam-chk {
   padding-left: 10px;
   border-left: 1px solid var(--line);
   color: var(--text);
@@ -428,4 +457,30 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
   }
   .v-resizer { display: none; }
   .viewer-panel { min-height: 70vh; }
+}
+
+.chip-menu {
+  position: fixed;
+  z-index: 80;
+  min-width: 148px;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+  box-shadow: 0 8px 24px rgba(16, 24, 40, 0.12);
+}
+.chip-menu button {
+  display: block;
+  width: 100%;
+  text-align: left;
+  border: 0;
+  background: transparent;
+  padding: 8px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--text);
+  cursor: pointer;
+}
+.chip-menu button:hover {
+  background: #f4f5f7;
 }

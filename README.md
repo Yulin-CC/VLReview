@@ -17,15 +17,15 @@
 <a id="start"></a>
 ## 1 怎么开始
 
-先复制示例配置，填本机路径和服务地址，再起页面。不要把填好的 `util/config.json` 和 `util/.env` 提交回去。
+先复制示例配置，填本机路径和服务地址，再起页面。不要把填好的 `config/config.json` 和 `config/.env` 提交回去。
 
 ```bash
-cp config.example.json util/config.json
-cp .env.example util/.env
-# 编辑 util/config.json：yoloe_root、gpi.endpoints、sam.url
-# 编辑 util/.env：ULTRALYTICS_API_KEY（用 Ultralytics 时）
+cp config/config.example.json config/config.json
+cp config/.env.example config/.env
+# 编辑 config/config.json：yoloe_root、gpi.endpoints、sam.url
+# 编辑 config/.env：ULTRALYTICS_API_KEY（用 Ultralytics 时）
 export YOLOE_ROOT=/path/to/YOLOE
-bash 0-build_server.sh
+bash 0-QuickStart/0-start.sh
 ```
 
 默认监听 `0.0.0.0:8088`。浏览器打开本机 `http://127.0.0.1:8088`。
@@ -39,22 +39,22 @@ bash 0-build_server.sh
 
 ```
 .
-├── 0-build_server.sh      # 起页面；YOLOE_ROOT / conda 用环境变量或本机脚本默认值
-├── config.example.json    # 提交用的配置模板（无主机路径）
-├── .env.example           # Ultralytics 密钥名
+├── README.md
+├── 0-Agent-demo/          # 本机工作区（不进 git）：三槽 + 操作卡
+├── 0-QuickStart/
+│   └── 0-start.sh         # 起页面
 ├── config/
+│   ├── config.example.json
+│   ├── .env.example
 │   └── default_notrain.yaml
-└── util/
-    ├── server.py          # HTTP 入口
-    ├── app.py             # 任务与页面
-    ├── adapter.py         # YOLOE 本地推理
-    ├── ultra_client.py    # Ultralytics 云端
-    ├── gpi_client.py      # GroundingPI OpenAI 兼容口
-    ├── sam_refine.py      # Triton SAM 细化（可选）
-    └── static/            # 单页
+├── util/                  # 页面与适配层
+├── data/                  # 运行时任务（不进 git）
+├── weights/               # 本机权重（不进 git）
+├── logs/                  # 运行日志（不进 git）
+└── z-others/              # 内部笔记与参考材料
 ```
 
-`data/`、`weights/`、运行日志不进 git。权重放到本机 `weights/`，或在配置里指向 YOLOE 仓。
+克隆后：`cp config/config.example.json config/config.json`，再 `bash 0-QuickStart/0-start.sh`。
 
 ---
 
@@ -70,10 +70,10 @@ bash 0-build_server.sh
 | `sam.url` | Triton SAM `host:port`；本机 loopback 可用 `127.0.0.1` |
 | `device` | 如 `cuda:0` |
 
-Ultralytics 密钥只写在 `util/.env` 或进程环境，不要写进 json。
+Ultralytics 密钥只写在 `config/.env` 或进程环境，不要写进 json。
 
 ---
 
 ## 4 注意
 
-本仓库是页面与适配层，不含 vLLM 源码、不含模型权重。克隆后按本机目录改 `0-build_server.sh` 里的 conda 与 `YOLOE_ROOT` 默认值。
+本仓库是页面与适配层，不含 vLLM 源码、不含模型权重。克隆后按本机目录改 `0-QuickStart/0-start.sh` 里的 conda 与 `YOLOE_ROOT` 默认值。

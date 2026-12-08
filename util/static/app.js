@@ -25,6 +25,10 @@ const state = {
   previewToken: 0,
   source: "",
   appending: false,
+  viewModel: "",
+  appendingModel: "",
+  namesByModel: {},
+  sideTab: "models",
   selected: null,
   selKey: "",
   formTaskId: "",
@@ -253,10 +257,9 @@ function applyTaskForm(hasTask) {
     // 正在这个框里打字就别覆盖（轮询每秒都会走到这儿，光标不能被冲掉）
     //-------------#
     const focused = (el) => document.activeElement === el;
-    const names = (p.names || []).join(", ");
-    if (names && !focused(namesEl)) namesEl.value = names;
     if (p.conf != null && !focused(confEl)) confEl.value = p.conf;
-    const mid = String((task.model || {}).id || "");
+    if (!state.viewModel) state.viewModel = String((task.model || {}).id || "");
+    const mid = viewModelId() || String((task.model || {}).id || "");
     if (mid) {
       const options = sel.options ? Array.from(sel.options) : [];
       if (!options.some((o) => o.value === mid)) {
@@ -265,8 +268,9 @@ function applyTaskForm(hasTask) {
         opt.textContent = mid;
         sel.appendChild(opt);
       }
-      sel.value = mid;
+      if (!focused(sel)) sel.value = mid;
     }
+    if (!focused(namesEl)) namesEl.value = namesForModel(viewModelId());
     //-------------#
     // 模型下拉一直可编辑：换模型会开一条新任务（POST /rerun），不往这条里混
     //-------------#
@@ -283,23 +287,41 @@ function applyTaskForm(hasTask) {
 //-------------#
 // 主按钮：没任务=开始推理；模型与本任务相同=继续推理（追加）；不同=换模型重新推理
 //-------------#
+function taskBusy() {
+  if (!state.task) return false;
+  if (state.appending || state.task.appending) return true;
+  const st = String(state.task.status || "");
+  return st === "running" || st === "queued";
+}
+
 function refreshMainButton() {
   const btn = $("submit");
   if (!btn) return;
   const sel = $("model");
+  const hint = $("submit-busy");
+  if (hint) {
+    hint.hidden = true;
+    hint.textContent = "";
+  }
+  const busy = taskBusy();
   let label = "开始推理";
+  let disabled = false;
   if (state.task) {
     const taskModel = String((state.task.model || {}).id || "");
     const picked = String((sel && sel.value) || "") || taskModel;
-    label = picked === taskModel ? "继续推理（追加到这条）" : "换模型重新推理";
+    if (busy) {
+      label = "推理进行中，请稍候…";
+      disabled = true;
+    } else {
+      label = "继续推理（追加到这条）";
+    }
   }
   btn.textContent = label;
-  btn.disabled = !!(state.task && state.appending);
+  btn.disabled = disabled;
+  btn.classList.toggle("busy", disabled);
+  btn.title = "";
 }
 
-//-------------#
-// 换模型重新推理：同一批图 + 同一个来源开一条新任务，原任务不动
-//-------------#
 async function rerunWithModel() {
   const btn = $("submit");
   const model = $("model").value;
@@ -332,15 +354,20 @@ async function appendToTask() {
     setMsg("提示词不能为空", true);
     return;
   }
+  if (taskBusy()) {
+    refreshMainButton();
+    return;
+  }
   btn.disabled = true;
   setMsg("已提交，追加中…");
   try {
     const res = await api(`/api/tasks/${state.task.id}/append`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ names: names, conf: $("conf").value }),
+      body: JSON.stringify({ names: names, conf: $("conf").value, model: $("model").value }),
     });
     state.appending = true;
+    state.appendingModel = String((res.model && res.model.id) || $("model").value || "");
     setMsg(`已提交，追加中…（${(res.names || []).length} 个词）`);
     startPoll();
   } catch (e) {
@@ -355,8 +382,8 @@ async function appendToTask() {
 //-------------#
 function finishAppend(task) {
   state.appending = false;
-  const btn = $("submit");
-  if (btn) btn.disabled = false;
+  state.appendingModel = "";
+  refreshMainButton();
   const runs = [];
   ((task && task.items) || []).forEach((it) => {
     (it.runs || []).forEach((r) => runs.push(r));
@@ -372,29 +399,73 @@ function finishAppend(task) {
   setMsg(`已追加：新增 ${added} 个结果`, false, 4000);
 }
 
+function refreshSamButton() {
+  const btn = $("btn-sam");
+  if (!btn) return;
+  const item = currentItem();
+  btn.classList.remove("busy");
+  if (!state.samAvailable) {
+    btn.disabled = true;
+    btn.textContent = "Triton SAM";
+    btn.title = "Triton SAM 不可用";
+    return;
+  }
+  if (!item || item.status !== "success") {
+    btn.disabled = true;
+    btn.textContent = "Triton SAM";
+    btn.title = "当前图推理成功后可做 SAM";
+    return;
+  }
+  const key = samKey();
+  const status = (item.sam && item.sam.status) || "";
+  const busy = status === "running" || status === "queued" || (samMissing(item) && state.samReq[key]);
+  const err = state.samErr[key] || (status === "error" ? (item.sam && item.sam.message) : "");
+  if (busy) {
+    btn.disabled = true;
+    btn.textContent = "Triton SAM…";
+    btn.title = "仅处理当前这张图";
+    btn.classList.add("busy");
+    return;
+  }
+  btn.disabled = false;
+  if (err) {
+    btn.textContent = "Triton SAM";
+    btn.title = String(err);
+    return;
+  }
+  if (status === "done") {
+    btn.textContent = "Triton SAM";
+    btn.title = "再跑一次当前图";
+    return;
+  }
+  btn.textContent = "Triton SAM";
+  btn.title = "仅对当前图像做 Triton SAM";
+}
+
+function renderCurFile() {
+  const el = $("cur-file-name");
+  if (!el) return;
+  const item = currentItem();
+  el.textContent = (item && item.name) ? item.name : "—";
+  const wrap = $("cur-file");
+  if (wrap) wrap.title = el.textContent;
+}
+
 function applySamConfig(sam) {
-  const chk = $("show-sam");
-  const label = $("sam-chk-label");
-  if (!chk) return;
   const available = !!sam.available;
   state.samAvailable = available;
-  if (!available && state.samOn) {
-    state.samOn = false;
-    saveSamPref(false);
+  const btn = $("btn-sam");
+  if (btn) {
+    btn.title = available
+      ? `仅对当前图像用 Triton SAM（${sam.url || "?"}）按框重算掩膜`
+      : `Triton SAM 不可用（${sam.url || "服务端未配置 sam"}）`;
   }
-  chk.checked = state.samOn;
-  chk.disabled = !available;
-  if (label) {
-    label.classList.toggle("off", !available);
-    label.title = available
-      ? `勾选后掩膜用 Triton SAM（${sam.url || "?"}）按框重算；不勾沿用 YOLOE 掩膜`
-      : `Triton SAM 不可用（${sam.url || "服务端未配置 sam"}），掩膜沿用 YOLOE`;
-  }
+  refreshSamButton();
 }
 
 function samOn() {
-  const chk = $("show-sam");
-  return !!(chk && chk.checked && !chk.disabled);
+  // 叠图：当前框已有 SAM 点就用 SAM，没有则退回原掩膜。不再靠勾选开关。
+  return true;
 }
 
 function statusLabel(s) {
@@ -415,42 +486,100 @@ function hiddenSet(modelId) {
   return state.hiddenByModel[id];
 }
 
+function regionModelOf(r) {
+  return String((r && r.model) || (state.task && state.task.model && state.task.model.id) || "");
+}
+
+function viewModelId() {
+  return String(state.viewModel || ($("model") && $("model").value) || (state.task && state.task.model && state.task.model.id) || "");
+}
+
+function namesForModel(mid) {
+  const id = String(mid || "");
+  if (!id) return "";
+  if (state.namesByModel && Object.prototype.hasOwnProperty.call(state.namesByModel, id)) {
+    return state.namesByModel[id];
+  }
+  const runs = [];
+  ((state.task && state.task.items) || []).forEach((it) => {
+    (it.runs || []).forEach((r) => runs.push(r));
+  });
+  for (let i = runs.length - 1; i >= 0; i -= 1) {
+    if (String(runs[i].model || "") === id && (runs[i].names || []).length) {
+      return (runs[i].names || []).join(", ");
+    }
+  }
+  if (id === String((state.task && state.task.model && state.task.model.id) || "")) {
+    return ((state.task.params && state.task.params.names) || []).join(", ");
+  }
+  return "";
+}
+
+function rememberNames() {
+  const mid = viewModelId();
+  const el = $("names");
+  if (!mid || !el) return;
+  if (!state.namesByModel) state.namesByModel = {};
+  state.namesByModel[mid] = el.value;
+}
+
+function fillNamesFor(mid) {
+  const el = $("names");
+  if (!el) return;
+  el.value = namesForModel(mid);
+}
+
+function selectViewModel(mid) {
+  const id = String(mid || "");
+  if (!id) return;
+  rememberNames();
+  state.viewModel = id;
+  const sel = $("model");
+  if (sel) sel.value = id;
+  fillNamesFor(id);
+  refreshMainButton();
+  renderModelChips();
+  draw();
+}
+
 function currentModelId() {
   return (state.task && state.task.model && state.task.model.id) || "";
 }
 
-function isLabelHidden(label) {
-  const mid = currentModelId();
+function isLabelHidden(label, modelId) {
+  const mid = modelId || currentModelId();
   if (!mid) return false;
   return hiddenSet(mid).has(String(label || ""));
 }
 
 function modelGroups() {
+  if (!state.task) return [];
   const byId = new Map();
-  (state.tasks || []).forEach((t) => {
-    const id = (t.model && t.model.id) || "unknown";
-    if (!byId.has(id)) {
-      byId.set(id, {
-        id,
-        name: (t.model && t.model.name) || id,
-        tasks: [],
-      });
-    }
-    byId.get(id).tasks.push(t);
+  const add = (id, name) => {
+    const mid = String(id || "");
+    if (!mid || byId.has(mid)) return;
+    const cfg = ((state.config && state.config.models) || []).find((m) => m.id === mid);
+    byId.set(mid, {
+      id: mid,
+      name: (cfg && cfg.name) || name || mid,
+      tasks: [state.task],
+    });
+  };
+  const tm = state.task.model || {};
+  add(tm.id, tm.name);
+  (state.task.models || []).forEach((m) => add(m && m.id, m && m.name));
+  (state.task.items || []).forEach((it) => {
+    ((it.result && it.result.regions) || []).forEach((r) => add(regionModelOf(r), r && r.modelName));
   });
   const out = [];
   ((state.config && state.config.models) || []).forEach((m) => {
     if (byId.has(m.id)) out.push(byId.get(m.id));
   });
-  byId.forEach((g, id) => {
-    if (!out.some((x) => x.id === id)) out.push(g);
+  byId.forEach((g) => {
+    if (!out.some((x) => x.id === g.id)) out.push(g);
   });
-  // 右侧只显示本次打开的任务所用模型；其它历史模型不占卡片
-  const curMid = currentModelId();
-  if (!curMid) return [];
-  return out.filter((g) => g.id === curMid);
+  return out;
 }
-
 //-------------#
 // 芯片只列"当前这张图真有结果的类"：当前卡片看合并视图，其它卡片看同图在该模型任务里的结果
 //-------------#
@@ -479,35 +608,13 @@ function chipLabelsFor(g, active) {
     seen.add(lab);
     out.push(lab);
   };
-  if (active) {
-    mergedRegions().forEach((r) => push(String((r && r.label) || "")));
-    return out;
-  }
-  const name = imageName();
-  if (!name) return out; // 没有当前图，就没什么可列的
-  let missing = false;
-  (g.tasks || []).forEach((t) => {
-    const full = (state.taskCache && state.taskCache[t.id])
-      || (state.task && state.task.id === t.id ? state.task : null);
-    if (!full) {
-      missing = true;
-      return;
-    }
-    const it = (full.items || []).find((x) => x.name === name);
-    labelsFromItem(it).forEach(push);
+  const item = currentItem();
+  ((item && item.result && item.result.regions) || []).forEach((r) => {
+    if (regionModelOf(r) === g.id) push(String((r && r.label) || ""));
   });
-  if (missing) {
-    //-------------#
-    // 缓存里没有就先拉一次再重画；每个 (模型, 图片) 只拉一次，拉不到也不反复重试
-    //-------------#
-    const key = `${g.id}|${name}`;
-    if (!state.groupFetch[key]) {
-      state.groupFetch[key] = true;
-      ensureGroupTasks(g.id).then(() => renderModelChips()).catch(() => {});
-    }
-  }
   return out;
 }
+
 
 function mergedCountFor(label) {
   return mergedRegions().filter((r) => String((r && r.label) || "") === label).length;
@@ -518,11 +625,11 @@ function mergedCountFor(label) {
 //-------------#
 function groupTargets(label, allItems) {
   const name = imageName();
-  const g = modelGroups().find((x) => x.id === currentModelId());
+  const g = modelGroups().find((x) => x.id === viewModelId());
   const targets = [];
   if (!g || (!allItems && !name)) return targets;
   const hasLab = (item) => ((item && item.result && item.result.regions) || [])
-    .some((r) => String((r && r.label) || "") === label);
+    .some((r) => regionModelOf(r) === g.id && String((r && r.label) || "") === label);
   g.tasks.forEach((t) => {
     const full = (state.taskCache && state.taskCache[t.id])
       || (state.task && state.task.id === t.id ? state.task : null);
@@ -548,28 +655,10 @@ function mergedRegions() {
   const item = currentItem();
   if (!item) return [];
   const curId = (state.task && state.task.id) || "";
-  const fallback = tagRegions((item.result && item.result.regions) || [], curId, state.itemIndex);
-  const g = modelGroups().find((x) => x.id === currentModelId());
-  if (!g || !g.tasks.length) return fallback;
-  const picked = new Map();
-  g.tasks.forEach((t) => {
-    const full = (state.taskCache && state.taskCache[t.id]) || (state.task && state.task.id === t.id ? state.task : null);
-    if (!full) return;
-    const itemIndex = (full.items || []).findIndex((x) => x && x.name === item.name);
-    if (itemIndex < 0) return;
-    const it = full.items[itemIndex];
-    const regs = tagRegions((it && it.result && it.result.regions) || [], t.id, itemIndex);
-    const labels = new Set(regs.map((r) => String(r.label || "")));
-    labels.forEach((lab) => {
-      if (!lab || picked.has(lab)) return;
-      picked.set(lab, regs.filter((r) => String(r.label || "") === lab));
-    });
-  });
-  const out = [];
-  picked.forEach((rs) => { rs.forEach((r) => out.push(r)); });
-  return out.length ? out : fallback;
+  const mid = viewModelId();
+  const regs = ((item.result && item.result.regions) || []).filter((r) => regionModelOf(r) === mid);
+  return tagRegions(regs, curId, state.itemIndex);
 }
-
 //-------------#
 // 画布点选：按 region 外接框命中（掩膜也用外接框），取最上面那个
 //-------------#
@@ -577,7 +666,7 @@ function hitRegion(nx, ny) {
   const regions = mergedRegions();
   for (let i = regions.length - 1; i >= 0; i -= 1) {
     const r = regions[i];
-    if (!r || !r.box || isLabelHidden(r.label)) continue;
+    if (!r || !r.box || isLabelHidden(r.label, regionModelOf(r))) continue;
     const b = r.box;
     const x2 = b.x + b.w;
     const y2 = b.y + b.h;
@@ -671,6 +760,37 @@ async function ensureGroupTasks(modelId) {
   if (jobs.length) await Promise.all(jobs);
 }
 
+function setSideTab(tab) {
+  state.sideTab = tab === "files" ? "files" : "models";
+  document.querySelectorAll(".side-tab").forEach((b) => {
+    b.classList.toggle("active", b.getAttribute("data-tab") === state.sideTab);
+  });
+  const models = $("pane-models");
+  const files = $("pane-files");
+  if (models) models.hidden = state.sideTab !== "models";
+  if (files) files.hidden = state.sideTab !== "files";
+  if (state.sideTab === "files") renderFileList();
+}
+
+function renderFileList() {
+  const root = $("file-list");
+  if (!root) return;
+  const items = (state.task && state.task.items) || [];
+  if (!items.length) {
+    root.innerHTML = `<p class="hint">还没有打开任务。提交或点一条历史后，这里列出这批图。</p>`;
+    return;
+  }
+  const cur = state.itemIndex;
+  root.innerHTML = items.map((it, i) => {
+    const st = String(it.status || "");
+    const cls = st === "success" ? "ok" : (st === "failed" || st === "error" ? "fail" : (st === "running" || st === "queued" ? "run" : ""));
+    const nreg = ((it.result && it.result.regions) || []).length;
+    const meta = `${i + 1}/${items.length}  ${statusLabel(st)}${nreg ? "  ·  " + nreg + " 个目标" : ""}`;
+    const active = i === cur ? " active" : "";
+    return `<div class="img-item ${cls}${active}" data-item="${i}"><div><span class="dot"></span>${esc(it.name || ("#" + (i + 1)))}</div><div class="meta">${esc(meta)}</div></div>`;
+  }).join("");
+}
+
 function renderModelChips() {
   const root = $("model-chips");
   const scroll = root.scrollTop;
@@ -680,22 +800,32 @@ function renderModelChips() {
     root.innerHTML = `<p class="hint">尚未推理。提交后按模型显示描述词。</p>`;
     return;
   }
-  const activeId = currentModelId();
+  const activeId = viewModelId();
   groups.forEach((g) => {
     const latest = g.tasks[0];
     const names = chipLabelsFor(g, activeId === g.id);
+    let st = "queued";
+    let okCount = 0;
+    const itemCount = (state.task && state.task.items) ? state.task.items.length : (latest.itemCount || 0);
+    if (state.appending && state.appendingModel === g.id) st = "running";
+    else {
+      ((state.task && state.task.items) || []).forEach((it) => {
+        const has = ((it.result && it.result.regions) || []).some((r) => regionModelOf(r) === g.id);
+        if (has) okCount += 1;
+      });
+      st = okCount ? "completed" : "queued";
+    }
     const hidden = hiddenSet(g.id);
     const counts = {};
-    if (activeId === g.id) {
-      mergedRegions().forEach((r) => {
-        const k = String(r.label || "");
-        counts[k] = (counts[k] || 0) + 1;
-      });
-    }
+    ((currentItem() && currentItem().result && currentItem().result.regions) || []).forEach((r) => {
+      if (regionModelOf(r) !== g.id) return;
+      const k = String(r.label || "");
+      counts[k] = (counts[k] || 0) + 1;
+    });
     const chips = names.length
       ? names.map((name) => {
         const on = !hidden.has(name);
-        const n = activeId === g.id ? (counts[name] || 0) : "";
+        const n = counts[name] || 0;
         const color = chipColor(name);
         const bg = on ? chipFill(name) : "";
         //-------------#
@@ -715,7 +845,7 @@ function renderModelChips() {
       <div class="model-hd">
         <div class="model-open">
           <div class="model-name">${esc(g.name)}</div>
-          <div class="hint"><span class="status ${esc(latest.status)}">${esc(statusLabel(latest.status))}</span> · ${latest.okCount || 0}/${latest.itemCount || 0}</div>
+          <div class="hint"><span class="status ${esc(latest.status)}">${esc(statusLabel(st))}</span>  · ${okCount}/${itemCount}</div>
         </div>
         <button class="del" type="button" data-del-model="${esc(g.id)}" title="删除该模型全部记录">删除</button>
       </div>
@@ -723,6 +853,7 @@ function renderModelChips() {
     root.appendChild(card);
   });
   root.scrollTop = scroll;
+  if (state.sideTab === "files") renderFileList();
 }
 
 async function refreshTasks() {
@@ -894,6 +1025,7 @@ async function openTask(id) {
   const st = state.task.status;
   if (st === "running" || st === "queued" || state.appending) startPoll();
   else stopPoll();
+  refreshMainButton();
 }
 
 async function openModel(modelId) {
@@ -939,7 +1071,7 @@ function samKey() {
 }
 
 function samMetaText(item) {
-  if (!samOn()) return "";
+  if (!item) return "";
   if (!state.samAvailable) return "  SAM 不可用";
   if (!item) return "";
   const key = samKey();
@@ -961,41 +1093,9 @@ function renderSamStatus(item) {
   const el = $("sam-status");
   if (!el) return;
   el.hidden = true;
-  el.className = "sam-status";
   el.textContent = "";
-  if (!samOn()) return;
-  if (!state.samAvailable) {
-    el.hidden = false;
-    el.className = "sam-status err";
-    el.textContent = "SAM 不可用";
-    return;
-  }
-  if (!item) return;
-  const key = samKey();
-  const status = (item.sam && item.sam.status) || "";
-  const left = ((state.task && state.task.items) || []).filter((it) => samNeedsWork(it)).length;
-  const busy = status === "running" || (samMissing(item) && (state.samReq[key] || status === "queued"));
-  const err = state.samErr[key] || (status === "error" ? (item.sam && item.sam.message) : "");
-  if (busy || samMissing(item)) {
-    el.hidden = false;
-    el.className = "sam-status busy";
-    el.textContent = left > 1 ? ("掩膜生成中… 队列 " + left) : "掩膜生成中…";
-    return;
-  }
-  if (err) {
-    el.hidden = false;
-    el.className = "sam-status err";
-    el.textContent = "掩膜失败";
-    el.title = String(err);
-    return;
-  }
-  if (status === "done") {
-    const regs = (item.result && item.result.regions) || [];
-    const ok = regs.filter((r) => r.samPoints && r.samPoints.length >= 3).length;
-    el.hidden = false;
-    el.className = "sam-status ok";
-    el.textContent = (regs.length ? ("掩膜 " + ok + "/" + regs.length) : "掩膜已完成") + (left ? (" · 其余 " + left) : "");
-  }
+  el.title = "";
+  refreshSamButton();
 }
 
 function renderItemMeta(item) {
@@ -1013,6 +1113,9 @@ function renderItemMeta(item) {
   }
   $("item-meta").textContent = `${item.name}  ${state.itemIndex + 1}/${n}  ${statusLabel(item.status)}  ${regs.length} 个目标  ${cost}${extra}${samMetaText(item)}`;
   renderSamStatus(item);
+  renderCurFile();
+  refreshSamButton();
+  renderFileList();
 }
 
 function samItemKey(index) {
@@ -1031,47 +1134,59 @@ function taskSamPending() {
   return items.some((it) => samNeedsWork(it));
 }
 
-function maybeRequestSam() {
-  if (!samOn()) return;
+function requestCurrentSam() {
+  if (!state.samAvailable) {
+    refreshSamButton();
+    return;
+  }
   const taskId = state.task && state.task.id;
-  if (!taskId) return;
-  const items = state.task.items || [];
-  let started = 0;
-  items.forEach((item, index) => {
-    if (!samMissing(item)) return;
-    const key = samItemKey(index);
-    if (state.samReq[key]) return;
-    state.samReq[key] = true;
-    started += 1;
-    fetch(`/api/tasks/${taskId}/items/${index}/sam`, { method: "POST" })
-      .then((res) => res.json())
-      .then((data) => {
-        if (!data.ok) throw new Error((data.error && data.error.message) || "SAM request failed");
-        state.samErr[key] = "";
-        renderItemMeta(currentItem());
-        startSamPoll();
-      })
-      .catch((e) => {
-        state.samErr[key] = e.message;
-        state.samReq[key] = false;
-        renderItemMeta(currentItem());
-      });
-  });
-  if (started || taskSamPending()) startSamPoll();
+  const item = currentItem();
+  const index = state.itemIndex;
+  if (!taskId || !item || item.status !== "success") {
+    refreshSamButton();
+    return;
+  }
+  const key = samKey();
+  const st = (item.sam && item.sam.status) || "";
+  if (st === "running" || st === "queued") {
+    startSamPoll();
+    refreshSamButton();
+    return;
+  }
+  state.samErr[key] = "";
+  state.samReq[key] = true;
+  refreshSamButton();
+  renderItemMeta(item);
+  fetch(`/api/tasks/${taskId}/items/${index}/sam`, { method: "POST" })
+    .then((res) => res.json())
+    .then((data) => {
+      if (!data.ok) throw new Error((data.error && data.error.message) || "SAM request failed");
+      startSamPoll();
+      renderItemMeta(currentItem());
+      refreshSamButton();
+    })
+    .catch((e) => {
+      state.samErr[key] = e.message;
+      state.samReq[key] = false;
+      renderItemMeta(currentItem());
+      refreshSamButton();
+    });
+}
+
+function maybeRequestSam() {
+  // 旧入口：不再自动给整任务排队，只处理当前图（由按钮触发）。
+  requestCurrentSam();
 }
 
 function startSamPoll() {
   if (state.samPoll) return;
   state.samPoll = setInterval(() => {
-    if (!state.task || !samOn()) {
-      stopSamPoll();
-      return;
-    }
-    maybeRequestSam();
-    if (!taskSamPending()) {
+    const item = currentItem();
+    if (!state.task || !item || !samNeedsWork(item)) {
       stopSamPoll();
       draw();
-      renderItemMeta(currentItem());
+      renderItemMeta(item);
+      refreshSamButton();
       return;
     }
     openTask(state.task.id).catch(() => {});
@@ -1127,7 +1242,9 @@ async function showItem() {
   empty.classList.add("hidden");
   renderItemMeta(item);
   renderModelChips();
-  maybeRequestSam();
+  renderCurFile();
+  refreshSamButton();
+  if (item.sam && (item.sam.status === "running" || item.sam.status === "queued")) startSamPoll();
   if (item.error && item.error.message) {
     err.hidden = false;
     err.textContent = item.error.message;
@@ -1212,7 +1329,7 @@ function draw() {
   const showConf = $("show-conf").checked;
   const useSam = samOn();
   regions.forEach((r) => {
-    if (isLabelHidden(r.label)) return;
+    if (isLabelHidden(r.label, regionModelOf(r))) return;
     const color = colorFor(r.label);
     const isSel = sameSelection(state.selected, {
       taskId: r._taskId,
@@ -1290,8 +1407,8 @@ async function submit() {
   if (state.task) {
     const taskModel = String((state.task.model || {}).id || "");
     const picked = String($("model").value || "");
-    if (picked && picked !== taskModel) {
-      await rerunWithModel();
+    if (taskBusy()) {
+      refreshMainButton();
       return;
     }
     await appendToTask();
@@ -1422,10 +1539,11 @@ function bind() {
     onFilesPicked(e.target.files);
   });
   $("submit").addEventListener("click", submit);
+  $("names").addEventListener("input", rememberNames);
   //-------------#
   // 换模型就换按钮文案（同模型追加 / 异模型新建）
   //-------------#
-  $("model").addEventListener("change", refreshMainButton);
+  $("model").addEventListener("change", () => { selectViewModel($("model").value); });
   $("prev").addEventListener("click", () => {
     if (!state.task) {
       //-------------#
@@ -1502,17 +1620,33 @@ function bind() {
   $("show-box").addEventListener("change", onToggleDraw);  $("show-mask").addEventListener("change", onToggleDraw);
   $("show-label").addEventListener("change", draw);
   $("show-conf").addEventListener("change", draw);
-  $("show-sam").addEventListener("change", (e) => {
-    state.samOn = !!e.target.checked;
-    saveSamPref(state.samOn);
-    const key = samKey();
-    if (state.samOn) {
+  const samBtn = $("btn-sam");
+  if (samBtn) {
+    samBtn.addEventListener("click", () => {
+      const key = samKey();
       state.samErr[key] = "";
-      maybeRequestSam();
-    }
-    renderItemMeta(currentItem());
-    draw();
-  });
+      requestCurrentSam();
+    });
+  }
+  const tabs = $("side-tabs");
+  if (tabs) {
+    tabs.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-tab]");
+      if (!btn) return;
+      setSideTab(btn.getAttribute("data-tab"));
+    });
+  }
+  const fl = $("file-list");
+  if (fl) {
+    fl.addEventListener("click", (e) => {
+      const row = e.target.closest("[data-item]");
+      if (!row || !state.task) return;
+      const idx = Number(row.getAttribute("data-item"));
+      if (!Number.isFinite(idx)) return;
+      state.itemIndex = idx;
+      showItem();
+    });
+  }
   $("model-chips").addEventListener("click", async (e) => {
     const del = e.target.closest("[data-del-model]");
     const delPh = e.target.closest("[data-del-ph]");
@@ -1534,21 +1668,15 @@ function bind() {
     if (del) {
       const modelId = del.getAttribute("data-del-model");
       const g = modelGroups().find((x) => x.id === modelId);
-      const ids = (g && g.tasks || []).map((t) => t.id);
-      if (!ids.length) return;
-      if (!confirm(`删除「${(g && g.name) || modelId}」的 ${ids.length} 条记录？`)) return;
+      if (!state.task) return;
+      if (!confirm("从这条任务去掉该模型的结果？")) return;
       try {
-        for (const id of ids) {
-          await api(`/api/tasks/${id}`, { method: "DELETE" });
-          delete state.taskCache[id];
-        }
-        if (state.task && ids.includes(state.task.id)) {
-          state.task = null;
-          state.image = null;
-          stopPoll();
-          draw();
-        }
+        const task = await api(`/api/tasks/${state.task.id}/models/${encodeURIComponent(modelId)}`, { method: "DELETE" });
+        state.task = task;
+        state.taskCache[task.id] = task;
         await refreshTasks();
+        renderModelChips();
+        draw();
         await showItem();
       } catch (err) {
         setMsg(err.message, true);
@@ -1561,16 +1689,12 @@ function bind() {
       const set = hiddenSet(modelId);
       if (set.has(name)) set.delete(name);
       else set.add(name);
-      if (currentModelId() !== modelId) {
-        openModel(modelId).catch((err) => setMsg(err.message, true));
-      } else {
-        renderModelChips();
-        draw();
-      }
+      renderModelChips();
+      draw();
       return;
     }
     if (open) {
-      openModel(open.getAttribute("data-open-model")).catch((err) => setMsg(err.message, true));
+      selectViewModel(open.getAttribute("data-open-model"));
     }
   });
 
@@ -1699,9 +1823,7 @@ function initResizers() {
 
 async function main() {
   bind();
-  state.samOn = loadSamPref();
-  const samChk = $("show-sam");
-  if (samChk) samChk.checked = state.samOn;
+  state.samOn = false;
   //-------------#
   // 进页面就是干净空态：不恢复上次任务，历史结果去左下「历史任务」里点
   //-------------#

@@ -58,7 +58,7 @@
         <label class="chk"><input id="show-conf" type="checkbox" checked /> conf</label>
         <span class="toolbar-right">
         <span id="sam-status" class="sam-status" hidden></span>
-        <label class="chk sam-chk" id="sam-chk-label" title="勾选后掩膜用 Triton SAM 按框重算"><input id="show-sam" type="checkbox" /> SAM 掩膜</label>
+        <button type="button" id="btn-sam" class="sam-run" disabled>Triton SAM</button>
         </span>
       </div>
       <div class="stage" id="stage">
@@ -75,9 +75,17 @@
     <div class="v-resizer" id="res-side" title="拖动调整右侧宽度"></div>
 
     <section class="panel hist-panel">
-      <h2>模型</h2>
-      <p class="hint">一个模型一张卡片。点描述词显示/隐藏该类目标。</p>
-      <div id="model-chips"></div>
+      <div class="side-tabs" id="side-tabs">
+        <button type="button" class="side-tab active" data-tab="models">模型</button>
+        <button type="button" class="side-tab" data-tab="files">文件</button>
+      </div>
+      <div id="pane-models" class="side-pane">
+        <p class="hint">一个模型一张卡片。点描述词显示 / 隐藏该类目标。</p>
+        <div id="model-chips"></div>
+      </div>
+      <div id="pane-files" class="side-pane" hidden>
+        <div id="file-list"></div>
+      </div>
     </section>
   </main>
 

@@ -145,6 +145,7 @@ class TaskStore:
             "updatedAt": stamp,
             "status": "running",
             "model": model,
+            "models": [model],
             "params": params,
             "itemCount": len(items),
             "items": items,

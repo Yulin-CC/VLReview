@@ -31,6 +31,7 @@ DROP_ITEM_RE = re.compile(r"^/api/tasks/([^/]+)/items/(\d+)/drop/?$")
 DROP_BOX_RE = re.compile(r"^/api/tasks/([^/]+)/items/(\d+)/drop-box/?$")
 APPEND_TASK_RE = re.compile(r"^/api/tasks/([^/]+)/append/?$")
 RERUN_TASK_RE = re.compile(r"^/api/tasks/([^/]+)/rerun/?$")
+DROP_MODEL_RE = re.compile(r"^/api/tasks/([^/]+)/models/([^/]+)/?$")
 SAM_PROBE_INTERVAL = 30.0
 SAM_PROBE_TIMEOUT = 6.0
 
@@ -304,7 +305,23 @@ class ReviewApp:
         union = (ax2 - ax1) * (ay2 - ay1) + (bx2 - bx1) * (by2 - by1) - inter
         return inter / union if union > 0 else 0.0
 
-    def merge_regions(self, result: dict, fresh: list) -> tuple[dict, int]:
+    def _stamp_regions(self, regions: list, model: dict) -> list:
+        mid = str((model or {}).get("id") or "")
+        name = str((model or {}).get("name") or mid)
+        out = []
+        for r in regions or []:
+            if not isinstance(r, dict):
+                continue
+            rec = dict(r)
+            rec["model"] = mid
+            rec["modelName"] = name
+            out.append(rec)
+        return out
+
+    def _region_model(self, region: dict, default_mid: str = "") -> str:
+        return str((region or {}).get("model") or default_mid or "")
+
+    def merge_regions(self, result: dict, fresh: list, default_mid: str = "") -> tuple[dict, int]:
         """同 label 且 IoU >= 0.95 视为重复；其余并入。
         整类删除只是整理这一轮的结果，不当永久黑名单：用同一个词重新追加，
         删过的类会正常回来（droppedLabels 仍然记着，只是不再影响追加）。"""
@@ -316,8 +333,10 @@ class ReviewApp:
                 continue
             label = str(cand.get("label") or "")
             box = cand.get("box") or {}
+            cand_m = self._region_model(cand, default_mid)
             if any(
                 str((exist or {}).get("label") or "") == label
+                and self._region_model(exist, default_mid) == cand_m
                 and self._iou(box, (exist or {}).get("box") or {}) >= 0.95
                 for exist in regions
             ):
@@ -333,6 +352,14 @@ class ReviewApp:
             "names": (body or {}).get("names"),
             "conf": (body or {}).get("conf", (task.get("params") or {}).get("conf", 0.25)),
         })
+        want = str((body or {}).get("model") or "").strip()
+        try:
+            model = self.model_by_id(want or ((task.get("model") or {}).get("id") or ""))
+        except ValueError:
+            return 400, _err("模型不可用")
+        if not model.get("available"):
+            return 400, _err("模型不可用")
+        params["model"] = model["id"]
         with self._append_lock:
             task = self.store.load_task(task_id)
             if task.get("appending"):
@@ -341,15 +368,27 @@ class ReviewApp:
                 return 409, _err("这条任务正在推理，等它跑完")
             success = [it for it in (task.get("items") or []) if it.get("status") == "success"]
             if not success:
-                return 409, _err("这条任务里没有推理成功的图，没法追加")
-            self.store.update_task(task_id, {"appending": True, "status": "running"})
+                return 409, _err("这条任务里没有推理成功的图，无法追加")
+            models = list(task.get("models") or [])
+            if not any(str((m or {}).get("id") or "") == model["id"] for m in models):
+                models.append({"id": model["id"], "name": model.get("name") or model["id"]})
+            self.store.update_task(task_id, {
+                "appending": True,
+                "status": "running",
+                "models": models,
+            })
         self.enqueue_append(task_id, params)
-        print(f"[review] append {task_id}  names={params['names']}  conf={params['conf']}", flush=True)
-        return 202, _ok({"queued": True, "names": params["names"], "conf": params["conf"]})
+        print(
+            f"[review] append {task_id}  model={model['id']}  names={params['names']}  conf={params['conf']}",
+            flush=True,
+        )
+        return 202, _ok({
+            "queued": True,
+            "names": params["names"],
+            "conf": params["conf"],
+            "model": {"id": model["id"], "name": model.get("name") or model["id"]},
+        })
 
-    #-------------#
-    # 换模型重新推理：同一批图 + 同一个来源开一条新任务，原任务一个字节都不动
-    #-------------#
     def request_rerun(self, task_id: str, body: dict) -> tuple[int, dict]:
         task = self.store.load_task(task_id)
         model_id = str((body or {}).get("model") or "").strip()
@@ -420,13 +459,33 @@ class ReviewApp:
             "conf": params["conf"],
         })
 
+    def drop_model(self, task_id: str, model_id: str) -> dict:
+        task = self.store.load_task(task_id)
+        mid = str(model_id or "").strip()
+        default_mid = str((task.get("model") or {}).get("id") or "")
+        for item in task.get("items") or []:
+            index = int(item.get("index", 0))
+            result = dict(item.get("result") or {})
+            regs = [
+                r for r in (result.get("regions") or [])
+                if isinstance(r, dict) and self._region_model(r, default_mid) != mid
+            ]
+            result["regions"] = regs
+            self.store.update_item(task_id, index, {"result": result})
+        models = [m for m in (task.get("models") or []) if str((m or {}).get("id") or "") != mid]
+        patch = {"models": models}
+        if default_mid == mid and models:
+            patch["model"] = {"id": models[0]["id"], "name": models[0].get("name") or models[0]["id"]}
+        self.store.update_task(task_id, patch)
+        return self.store.load_task(task_id)
+
     def _run_append(self, task_id: str, params: dict):
         try:
             task = self.store.load_task(task_id)
-            model = self.model_by_id((task.get("model") or {}).get("id", ""))
-            weights = None if self._backend(model) != "yoloe_local" else Path(model["weights"])
+            model = self.model_by_id(str(params.get("model") or (task.get("model") or {}).get("id") or ""))
             names = list(params.get("names") or [])
             conf = float(params.get("conf") or 0.25)
+            default_mid = str((task.get("model") or {}).get("id") or "")
             for item in task.get("items") or []:
                 if item.get("status") != "success":
                     continue
@@ -436,13 +495,16 @@ class ReviewApp:
                     image_path = self.store.resolve_file(task_id, filename)
                     t0 = time.monotonic()
                     out = self._infer_one(model, image_path, {"names": names, "conf": conf})
+                    fresh = self._stamp_regions((out.get("result") or {}).get("regions") or [], model)
                     merged, added = self.merge_regions(
                         item.get("result") or {},
-                        (out.get("result") or {}).get("regions") or [],
+                        fresh,
+                        default_mid=default_mid,
                     )
                     runs = list(item.get("runs") or [])
                     runs.append({
                         "at": now_iso(),
+                        "model": model["id"],
                         "names": names,
                         "conf": conf,
                         "added": added,
@@ -755,9 +817,11 @@ class ReviewApp:
                 image_path = self.store.resolve_file(task_id, filename)
                 t0 = time.monotonic()
                 out = self._infer_one(model, image_path, params)
+                result = dict(out.get("result") or {})
+                result["regions"] = self._stamp_regions(result.get("regions") or [], model)
                 self.store.update_item(task_id, index, {
                     "status": "success",
-                    "result": out["result"],
+                    "result": result,
                     "error": None,
                     "costMs": out["costMs"],
                     "elapsedMs": int((time.monotonic() - t0) * 1000),
@@ -838,7 +902,16 @@ def make_handler(app: ReviewApp):
             parsed = urlparse(self.path)
             path = unquote(parsed.path)
             if not path.startswith("/api/tasks/"):
-                return self._json(404, _err("未找到"))
+                return self._json(404, _err("not found"))
+            match = DROP_MODEL_RE.match(path)
+            if match:
+                try:
+                    task = app.drop_model(match.group(1), match.group(2))
+                    return self._json(200, _ok(public_task(task)))
+                except FileNotFoundError:
+                    return self._json(404, _err("not found"))
+                except ValueError as exc:
+                    return self._json(400, _err(str(exc)))
             task_id = path[len("/api/tasks/"):].strip("/")
             try:
                 summary = app.store.delete_task(task_id)

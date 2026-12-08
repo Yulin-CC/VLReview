@@ -1,0 +1,28 @@
+{
+  "host": "0.0.0.0",
+  "port": 8088,
+  "backend": "yoloe_local",
+  "backend_order": ["yoloe_local", "ultralytics", "vllm_openai"],
+  "ultralytics": {
+    "enabled": true,
+    "api_key_env": ["ULTRALYTICS_API_KEY", "ULTRA_API_KEY"]
+  },
+  "gpi": {
+    "enabled": true,
+    "endpoints": [
+      {"base_url": "http://<ip>:8082/v1", "model": "<gpi-model>"},
+      {"base_url": "http://127.0.0.1:8082/v1", "model": "<gpi-model>"}
+    ]
+  },
+  "wevisone": {
+    "enabled": false,
+    "base_url": "http://<ip>:8083/v1",
+    "model": "<wevisone-model>"
+  },
+  "sam": {
+    "url": "<ip>:9001",
+    "python": "/path/to/miniconda3/envs/yoloe/bin/python"
+  },
+  "yoloe_root": "/path/to/YOLOE",
+  "device": "cuda:0"
+}

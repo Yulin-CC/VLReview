@@ -1,0 +1,19 @@
+# 运行产物
+__pycache__/
+*.py[oc]
+*.log
+logs/
+tmp/
+_tmp/
+.venv/
+
+# 数据与业务资料
+data/
+weights/
+0-Agent-demo/
+z-others/
+
+# 密钥与本机运行配置
+.env
+util/.env
+util/config.json

@@ -147,15 +147,12 @@ class YoloeAdapter:
         if width < 1 or height < 1:
             raise ValueError("图片尺寸无效")
 
-        scripts = self.yoloe_root / "0-QuickStart" / "scripts"
-        if str(scripts) not in sys.path:
-            sys.path.insert(0, str(scripts))
-        import predict as pred
-
         cfg = dict(self.predict_cfg)
         cfg["conf"] = checked["conf"]
-        kwargs = pred._build_predict_kwargs(
-            cfg, source=image, verbose=False,
+        skip = {"weights", "mode", "names", "output", "show_mask"}
+        kwargs = {k: v for k, v in cfg.items() if k not in skip and v is not None}
+        kwargs.update(
+            source=image, verbose=False,
             save=False, save_crop=False, save_txt=False, save_frames=False,
             conf=checked["conf"], device=self.device,
         )
@@ -424,7 +421,9 @@ class GroundingPIAdapter:
         image = Image.open(image_path).convert("RGB")
         width, height = image.size
         t0 = time.monotonic()
-        rows = self.client.locate(str(image_path), names)
+        base_url = str(params.get("base_url") or "").strip()
+        vllm_model = str(params.get("vllm_model") or "").strip()
+        rows = self.client.locate(str(image_path), names, base_url=base_url, model=vllm_model)
         cost_ms = int((time.monotonic() - t0) * 1000)
         regions = []
         for row in rows or []:
@@ -445,7 +444,7 @@ class GroundingPIAdapter:
                 },
             })
         print(
-            f"[review] gpi {image_path.name}  names={names}  dets={len(regions)}  {cost_ms}ms",
+            f"[review] {params.get('tag') or 'gpi'} {image_path.name}  ep={vllm_model or '-'} {base_url or 'pick'}  names={names}  dets={len(regions)}  {cost_ms}ms",
             flush=True,
         )
         return {

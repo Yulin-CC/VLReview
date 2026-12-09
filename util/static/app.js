@@ -25,6 +25,7 @@ const state = {
   previewToken: 0,
   source: "",
   appending: false,
+  busyScope: "",
   viewModel: "",
   appendingModel: "",
   namesByModel: {},
@@ -168,7 +169,7 @@ function updatePreviewMeta() {
   const n = (state.files || []).length;
   if (!n || !state.preview) return;
   const part = n > 1 ? ` · 第 ${state.preview.index + 1}/${n} 张` : "";
-  $("item-meta").textContent = `已选 ${n} 张${part} · 点「开始推理」`;
+  $("item-meta").textContent = `已选 ${n} 张${part} · 可推理当前或全部`;
 }
 
 //-------------#
@@ -219,6 +220,7 @@ function onFilesPicked(list) {
   });
   resetViewerForNewFiles();
   showPreview(0);
+  refreshMainButton();
 }
 
 function fillConfig(cfg) {
@@ -285,7 +287,7 @@ function applyTaskForm(hasTask) {
 }
 
 //-------------#
-// 主按钮：没任务=开始推理；模型与本任务相同=继续推理（追加）；不同=换模型重新推理
+// 主按钮：没任务=推理全部图像；模型与本任务相同=继续推理（追加）；不同=换模型重新推理
 //-------------#
 function taskBusy() {
   if (!state.task) return false;
@@ -295,31 +297,37 @@ function taskBusy() {
 }
 
 function refreshMainButton() {
-  const btn = $("submit");
-  if (!btn) return;
-  const sel = $("model");
+  const one = $("submit-one");
+  const all = $("submit");
+  if (!all) return;
+  const busy = taskBusy();
+  if (!busy) state.busyScope = "";
   const hint = $("submit-busy");
   if (hint) {
     hint.hidden = true;
     hint.textContent = "";
   }
-  const busy = taskBusy();
-  let label = "开始推理";
-  let disabled = false;
-  if (state.task) {
-    const taskModel = String((state.task.model || {}).id || "");
-    const picked = String((sel && sel.value) || "") || taskModel;
-    if (busy) {
-      label = "推理进行中，请稍候…";
-      disabled = true;
+  const scope = state.busyScope || "all";
+  const oneBusy = busy && scope === "current";
+  const allBusy = busy && scope !== "current";
+  const hasPreview = !state.task && (state.files || []).length > 0;
+  const showOne = !!state.task || hasPreview;
+  if (one) {
+    one.hidden = !showOne;
+    if (!showOne) {
+      one.disabled = true;
+      one.classList.remove("busy");
+      one.textContent = "推理当前图像";
     } else {
-      label = "继续推理（追加到这条）";
+      one.textContent = oneBusy ? "推理中，请稍候..." : "推理当前图像";
+      one.disabled = busy;
+      one.classList.toggle("busy", oneBusy);
     }
   }
-  btn.textContent = label;
-  btn.disabled = disabled;
-  btn.classList.toggle("busy", disabled);
-  btn.title = "";
+  all.hidden = false;
+  all.textContent = allBusy ? "推理中，请稍候..." : "推理全部图像";
+  all.disabled = busy;
+  all.classList.toggle("busy", allBusy);
 }
 
 async function rerunWithModel() {
@@ -347,7 +355,26 @@ async function rerunWithModel() {
   }
 }
 
-async function appendToTask() {
+async function runPending(indexes) {
+  state.busyScope = indexes && indexes.length === 1 ? "current" : "all";
+  refreshMainButton();
+  setMsg("已提交，推理中…");
+  try {
+    await api(`/api/tasks/${state.task.id}/run`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ indexes: indexes || [] }),
+    });
+    state.appending = true;
+    startPoll();
+  } catch (e) {
+    state.busyScope = "";
+    refreshMainButton();
+    setMsg(e.message, true);
+  }
+}
+
+async function appendToTask(scope) {
   const btn = $("submit");
   const names = String($("names").value || "").trim();
   if (!names) {
@@ -358,16 +385,25 @@ async function appendToTask() {
     refreshMainButton();
     return;
   }
-  btn.disabled = true;
+  state.busyScope = scope === "current" ? "current" : "all";
+  refreshMainButton();
   setMsg("已提交，追加中…");
   try {
     const res = await api(`/api/tasks/${state.task.id}/append`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ names: names, conf: $("conf").value, model: $("model").value }),
+      body: JSON.stringify({
+        names: names,
+        conf: $("conf").value,
+        model: $("model").value,
+        scope: scope === "current" ? "current" : "all",
+        index: state.itemIndex,
+      }),
     });
     state.appending = true;
+    state.busyScope = scope === "current" ? "current" : "all";
     state.appendingModel = String((res.model && res.model.id) || $("model").value || "");
+    refreshMainButton();
     setMsg(`已提交，追加中…（${(res.names || []).length} 个词）`);
     startPoll();
   } catch (e) {
@@ -383,6 +419,7 @@ async function appendToTask() {
 function finishAppend(task) {
   state.appending = false;
   state.appendingModel = "";
+  state.busyScope = "";
   refreshMainButton();
   const runs = [];
   ((task && task.items) || []).forEach((it) => {
@@ -403,6 +440,7 @@ function refreshSamButton() {
   const btn = $("btn-sam");
   if (!btn) return;
   const item = currentItem();
+  const regs = (item && item.result && item.result.regions) || [];
   btn.classList.remove("busy");
   if (!state.samAvailable) {
     btn.disabled = true;
@@ -410,36 +448,21 @@ function refreshSamButton() {
     btn.title = "Triton SAM 不可用";
     return;
   }
-  if (!item || item.status !== "success") {
+  const key = samKey();
+  const status = (item && item.sam && item.sam.status) || "";
+  const samBusy = status === "running" || status === "queued" || (item && samMissing(item) && state.samReq[key]);
+  if (samBusy) {
     btn.disabled = true;
     btn.textContent = "Triton SAM";
-    btn.title = "当前图推理成功后可做 SAM";
-    return;
-  }
-  const key = samKey();
-  const status = (item.sam && item.sam.status) || "";
-  const busy = status === "running" || status === "queued" || (samMissing(item) && state.samReq[key]);
-  const err = state.samErr[key] || (status === "error" ? (item.sam && item.sam.message) : "");
-  if (busy) {
-    btn.disabled = true;
-    btn.textContent = "Triton SAM…";
-    btn.title = "仅处理当前这张图";
+    btn.title = "正在处理当前这张图";
     btn.classList.add("busy");
     return;
   }
+  const ready = !!(item && (item.status === "success" || regs.length));
   btn.disabled = false;
-  if (err) {
-    btn.textContent = "Triton SAM";
-    btn.title = String(err);
-    return;
-  }
-  if (status === "done") {
-    btn.textContent = "Triton SAM";
-    btn.title = "再跑一次当前图";
-    return;
-  }
   btn.textContent = "Triton SAM";
-  btn.title = "仅对当前图像做 Triton SAM";
+  btn.title = ready ? "只对当前图像做 Triton SAM" : "当前图推理成功后可做 SAM";
+  btn.classList.toggle("idle", !ready);
 }
 
 function renderCurFile() {
@@ -472,6 +495,7 @@ function statusLabel(s) {
   return ({
     running: "进行中",
     queued: "排队",
+    pending: "待推理",
     completed: "完成",
     partial_failed: "部分失败",
     failed: "失败",
@@ -1136,13 +1160,16 @@ function taskSamPending() {
 
 function requestCurrentSam() {
   if (!state.samAvailable) {
+    setMsg("Triton SAM 不可用", true, 4000);
     refreshSamButton();
     return;
   }
   const taskId = state.task && state.task.id;
   const item = currentItem();
   const index = state.itemIndex;
-  if (!taskId || !item || item.status !== "success") {
+  const regs = (item && item.result && item.result.regions) || [];
+  if (!taskId || !item || (item.status !== "success" && !regs.length)) {
+    setMsg("当前图推理成功后可做 SAM", true, 4000);
     refreshSamButton();
     return;
   }
@@ -1400,27 +1427,33 @@ function clientToNorm(ev) {
   };
 }
 
-async function submit() {
+async function submit(scope) {
   //-------------#
   // 已经打开一条任务时：同模型=追加到这条，换模型=开一条新任务
   //-------------#
   if (state.task) {
-    const taskModel = String((state.task.model || {}).id || "");
-    const picked = String($("model").value || "");
     if (taskBusy()) {
       refreshMainButton();
       return;
     }
-    await appendToTask();
+    const item = currentItem();
+    const st = item && String(item.status || "");
+    if (scope === "current" && item && (st === "pending" || st === "queued")) {
+      await runPending([state.itemIndex]);
+      return;
+    }
+    if (scope === "all") {
+      const pending = ((state.task.items || []).map((it, i) => (it && it.status === "pending" ? i : -1)).filter((i) => i >= 0));
+      if (pending.length) {
+        await runPending(pending);
+        return;
+      }
+    }
+    await appendToTask(scope === "current" ? "current" : "all");
     return;
   }
   if (!state.files.length) {
     setMsg("请先选择图片", true);
-    return;
-  }
-  const limMB = (state.config && state.config.maxUploadMB) || 64;
-  if (filesSize() / (1024 * 1024) > limMB) {
-    setMsg(`选中 ${fmtMB(filesSize())} MB，超过上限 ${limMB} MB，请少选几张`, true);
     return;
   }
   const model = $("model").value;
@@ -1433,7 +1466,22 @@ async function submit() {
   fd.append("names", $("names").value);
   fd.append("conf", $("conf").value);
   fd.append("source", state.source || pickSource(state.files));
-  state.files.forEach((f) => fd.append("files", f, f.name));
+  fd.append("scope", scope === "current" ? "current" : "all");
+  fd.append("index", String((state.preview && state.preview.index) || 0));
+  const upload = state.files;
+  if (!upload.length || !upload[0]) {
+    setMsg("请先选择图片", true);
+    return;
+  }
+  const limMB = (state.config && state.config.maxUploadMB) || 64;
+  const upSize = upload.reduce((s, f) => s + (f.size || 0), 0);
+  if (upSize / (1024 * 1024) > limMB) {
+    setMsg(`选中 ${fmtMB(upSize)} MB，超过上限 ${limMB} MB`, true);
+    return;
+  }
+  upload.forEach((f) => fd.append("files", f, f.name));
+  state.busyScope = scope === "current" ? "current" : "all";
+  refreshMainButton();
   $("submit").disabled = true;
   setMsg("提交中…");
   try {
@@ -1538,7 +1586,9 @@ function bind() {
   $("folder").addEventListener("change", (e) => {
     onFilesPicked(e.target.files);
   });
-  $("submit").addEventListener("click", submit);
+  $("submit").addEventListener("click", () => submit("all"));
+  const oneBtn = $("submit-one");
+  if (oneBtn) oneBtn.addEventListener("click", () => submit("current"));
   $("names").addEventListener("input", rememberNames);
   //-------------#
   // 换模型就换按钮文案（同模型追加 / 异模型新建）

@@ -31,6 +31,7 @@ DROP_ITEM_RE = re.compile(r"^/api/tasks/([^/]+)/items/(\d+)/drop/?$")
 DROP_BOX_RE = re.compile(r"^/api/tasks/([^/]+)/items/(\d+)/drop-box/?$")
 APPEND_TASK_RE = re.compile(r"^/api/tasks/([^/]+)/append/?$")
 RERUN_TASK_RE = re.compile(r"^/api/tasks/([^/]+)/rerun/?$")
+RUN_TASK_RE = re.compile(r"^/api/tasks/([^/]+)/run/?$")
 DROP_MODEL_RE = re.compile(r"^/api/tasks/([^/]+)/models/([^/]+)/?$")
 SAM_PROBE_INTERVAL = 30.0
 SAM_PROBE_TIMEOUT = 6.0
@@ -199,7 +200,11 @@ class ReviewApp:
         if backend == "ultralytics":
             return self.ultra.infer(image_path, params)
         if backend == "vllm_openai":
-            return self.gpi.infer(image_path, params)
+            p = dict(params or {})
+            p["base_url"] = str(model.get("base_url") or "").strip()
+            p["vllm_model"] = str(model.get("vllm_model") or "").strip()
+            p["tag"] = str(model.get("id") or "vllm")
+            return self.gpi.infer(image_path, p)
         raise ValueError(f"未知 backend: {backend}")
 
     def _load_models(self, rows: list) -> list[dict]:
@@ -222,12 +227,17 @@ class ReviewApp:
                     print(f"[review] ultra model {mid} unavailable (no API key)", flush=True)
                 continue
             if backend == "vllm_openai":
+                base_url = str(row.get("base_url") or "").strip().rstrip("/")
+                vllm_model = str(row.get("model") or "").strip()
+                ok = self.gpi.client.health_url(base_url) if base_url else self.gpi.available()
                 item = {
                     "id": mid,
                     "name": str(row.get("name") or mid),
                     "weights": "",
                     "backend": backend,
-                    "available": self.gpi.available(),
+                    "base_url": base_url,
+                    "vllm_model": vllm_model,
+                    "available": ok,
                 }
                 models.append(item)
                 continue
@@ -346,6 +356,30 @@ class ReviewApp:
         merged["regions"] = regions
         return merged, added
 
+    def request_run_pending(self, task_id: str, body: dict | None = None) -> tuple[int, dict]:
+        body = body if isinstance(body, dict) else {}
+        want = body.get("indexes")
+        want_set = None
+        if want is not None:
+            try:
+                want_set = set(int(x) for x in want)
+            except (TypeError, ValueError):
+                return 400, _err("indexes 无效")
+        task = self.store.load_task(task_id)
+        n = 0
+        for item in task.get("items") or []:
+            idx = int(item.get("index", 0))
+            if want_set is not None and idx not in want_set:
+                continue
+            if item.get("status") == "pending":
+                self.store.update_item(task_id, idx, {"status": "queued", "error": None})
+                n += 1
+        if n == 0:
+            return 409, _err("没有待推理的图像")
+        self.store.update_task(task_id, {"status": "running", "appending": False})
+        self.enqueue(task_id)
+        return 202, _ok({"queued": n})
+
     def request_append(self, task_id: str, body: dict) -> tuple[int, dict]:
         task = self.store.load_task(task_id)
         params = self.adapter.validate_params({
@@ -360,6 +394,15 @@ class ReviewApp:
         if not model.get("available"):
             return 400, _err("模型不可用")
         params["model"] = model["id"]
+        scope = str((body or {}).get("scope") or "all").strip().lower()
+        if scope == "current":
+            try:
+                idx = int((body or {}).get("index"))
+            except (TypeError, ValueError):
+                return 400, _err("缺少当前图像")
+            params["indexes"] = [idx]
+        else:
+            params["indexes"] = None
         with self._append_lock:
             task = self.store.load_task(task_id)
             if task.get("appending"):
@@ -367,6 +410,9 @@ class ReviewApp:
             if task.get("status") in ("running", "queued"):
                 return 409, _err("这条任务正在推理，等它跑完")
             success = [it for it in (task.get("items") or []) if it.get("status") == "success"]
+            want = params.get("indexes")
+            if want is not None:
+                success = [it for it in success if int(it.get("index", -1)) in set(int(x) for x in want)]
             if not success:
                 return 409, _err("这条任务里没有推理成功的图，无法追加")
             models = list(task.get("models") or [])
@@ -486,10 +532,14 @@ class ReviewApp:
             names = list(params.get("names") or [])
             conf = float(params.get("conf") or 0.25)
             default_mid = str((task.get("model") or {}).get("id") or "")
+            want = params.get("indexes")
+            want_set = set(int(x) for x in want) if want is not None else None
             for item in task.get("items") or []:
                 if item.get("status") != "success":
                     continue
                 index = int(item.get("index", 0))
+                if want_set is not None and index not in want_set:
+                    continue
                 try:
                     filename = Path(item["inputs"][0]["url"]).name
                     image_path = self.store.resolve_file(task_id, filename)
@@ -940,6 +990,9 @@ def make_handler(app: ReviewApp):
                 match = RERUN_TASK_RE.match(path)
                 if match:
                     return self._rerun(match.group(1))
+                match = RUN_TASK_RE.match(path)
+                if match:
+                    return self._run_pending(match.group(1))
                 return self._json(404, _err("未找到"))
             try:
                 task = self._create_task()
@@ -990,6 +1043,19 @@ def make_handler(app: ReviewApp):
                 if not isinstance(body, dict):
                     raise ValueError("请求体需为 JSON 对象")
                 code, payload = app.request_drop_box(task_id, index, body.get("index"))
+                return self._json(code, payload)
+            except FileNotFoundError:
+                return self._json(404, _err("任务不存在"))
+            except ValueError as exc:
+                return self._json(400, _err(str(exc)))
+            except Exception as exc:
+                traceback.print_exc()
+                return self._json(500, _err(str(exc)))
+
+        def _run_pending(self, task_id: str):
+            try:
+                body = self._read_json() if int(self.headers.get("Content-Length") or 0) else {}
+                code, payload = app.request_run_pending(task_id, body if isinstance(body, dict) else {})
                 return self._json(code, payload)
             except FileNotFoundError:
                 return self._json(404, _err("任务不存在"))
@@ -1098,6 +1164,16 @@ def make_handler(app: ReviewApp):
                     "error": None,
                     "costMs": None,
                 })
+            scope = str(fields.get("scope") or "all").strip().lower()
+            if scope == "current" and items:
+                try:
+                    want = int(fields.get("index"))
+                except (TypeError, ValueError):
+                    want = 0
+                want = max(0, min(len(items) - 1, want))
+                for it in items:
+                    if int(it.get("index", 0)) != want:
+                        it["status"] = "pending"
             task = app.store.create_task(
                 model={"id": model["id"], "name": model["name"]},
                 params={"names": params["names"], "conf": params["conf"]},

@@ -17,6 +17,11 @@ REF_RE = re.compile(
     r"<\|object_ref_start\|>(.*?)<\|object_ref_end\|>\s*<\|box_start\|>(.*?)<\|box_end\|>",
     re.S,
 )
+REF_RE_HTML = re.compile(
+    r"<ref>(.*?)</ref>\s*<box>(.*?)</box>",
+    re.S | re.I,
+)
+
 COORD_RE = re.compile(r"<(\d{1,4})>")
 
 
@@ -59,7 +64,9 @@ def grid_to_xyxy(nums, w: int, h: int):
 
 def parse_boxes(raw: str, w: int, h: int) -> list:
     out = []
-    for m in REF_RE.finditer(raw or ""):
+    text = raw or ""
+    spans = list(REF_RE.finditer(text)) + list(REF_RE_HTML.finditer(text))
+    for m in spans:
         label = (m.group(1) or "").strip()
         inner = (m.group(2) or "").strip()
         if not label or inner.lower() == "none":
@@ -128,10 +135,13 @@ class GroundingPIClient:
             + msg
         )
 
-    def chat_image(self, image_path: str, prompt: str, max_tokens=8192) -> str:
+    def chat_image(self, image_path: str, prompt: str, max_tokens=8192, base_url: str = "", model: str = "") -> str:
         if not os.path.isfile(image_path):
             raise FileNotFoundError(image_path)
-        base_url, model = self.pick()
+        if str(base_url or "").strip() and str(model or "").strip():
+            base_url, model = str(base_url).rstrip("/"), str(model).strip()
+        else:
+            base_url, model = self.pick()
         url = base_url.rstrip("/") + "/chat/completions"
         payload = {
             "model": model,
@@ -169,14 +179,14 @@ class GroundingPIClient:
             raise RuntimeError(f"空 content: {msg!r}")
         return content
 
-    def locate(self, image_path: str, classes, extra_text: str = "") -> list:
+    def locate(self, image_path: str, classes, extra_text: str = "", base_url: str = "", model: str = "") -> list:
         from PIL import Image
 
         prompt = locate_prompt(classes)
         extra = str(extra_text or "").strip()
         if extra:
             prompt = prompt + "\n" + extra
-        raw = self.chat_image(image_path, prompt)
+        raw = self.chat_image(image_path, prompt, base_url=base_url, model=model)
         im = Image.open(image_path)
         w, h = im.size
         return parse_boxes(raw, w, h)

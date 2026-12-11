@@ -1,10 +1,17 @@
 {
   "host": "0.0.0.0",
   "port": 8088,
+  "device": "cuda:0",
   "backend": "yoloe_local",
   "backend_order": ["yoloe_local", "ultralytics", "vllm_openai"],
+  "mobileclip": "weights/mobileclip_blt.pt",
+  "predict_config": "config/default_notrain.yaml",
+  "yoloe_root": "/path/to/YOLOE",
   "ultralytics": {
     "enabled": true,
+    "base_url": "https://api.ultralytics.com/v1",
+    "predict_path": "/predict",
+    "model": "vlm-4b",
     "api_key_env": ["ULTRALYTICS_API_KEY", "ULTRA_API_KEY"]
   },
   "gpi": {
@@ -21,8 +28,35 @@
   },
   "sam": {
     "url": "<ip>:9001",
+    "encoder": "sam_vit_h_encoder",
+    "decoder": "sam_vit_h_decoder",
     "python": "/path/to/miniconda3/envs/yoloe/bin/python"
   },
-  "yoloe_root": "/path/to/YOLOE",
-  "device": "cuda:0"
+  "models": [
+    {
+      "id": "local-yoloe",
+      "name": "YOLOE local",
+      "backend": "yoloe_local",
+      "weights": "weights/<weights>.pt"
+    },
+    {
+      "id": "ulvlm",
+      "name": "Ultralytics VLM (cloud)",
+      "backend": "ultralytics"
+    },
+    {
+      "id": "gpi",
+      "name": "GroundingPI (vLLM)",
+      "backend": "vllm_openai",
+      "base_url": "http://<ip>:8082/v1",
+      "model": "<gpi-model>"
+    },
+    {
+      "id": "wevisone",
+      "name": "WeVisOne-VL (vLLM)",
+      "backend": "vllm_openai",
+      "base_url": "http://<ip>:8083/v1",
+      "model": "<wevisone-model>"
+    }
+  ]
 }
